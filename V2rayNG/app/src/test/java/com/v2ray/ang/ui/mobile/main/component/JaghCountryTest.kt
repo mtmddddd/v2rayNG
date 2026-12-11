@@ -1,8 +1,8 @@
 package com.v2ray.ang.ui.mobile.main.component
 
-import org.junit.Assert.assertEquals
-import org.junit.Assert.assertTrue
-import org.junit.Test
+import org.junit.jupiter.api.Assertions.assertEquals
+import org.junit.jupiter.api.Assertions.assertTrue
+import org.junit.jupiter.api.Test
 import java.util.Locale
 
 class JaghCountryTest {
