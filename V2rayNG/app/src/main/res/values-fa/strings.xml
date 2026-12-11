@@ -599,4 +599,20 @@
     <string name="action_more">بیشتر</string>
     <string name="action_clear">پاک کردن</string>
     <string name="connection_connected_tv">متصل است</string>
+    <!-- Jagh VPN home screen -->
+    <string name="jagh_connect">اتصال</string>
+    <string name="jagh_disconnect">قطع اتصال</string>
+    <string name="jagh_connecting">در حال اتصال…</string>
+    <string name="jagh_ip">آی‌پی</string>
+    <string name="jagh_ping">پینگ</string>
+    <string name="jagh_upload">آپلود</string>
+    <string name="jagh_download">دانلود</string>
+    <string name="jagh_conn_time">زمان اتصال</string>
+    <string name="jagh_ip_country">کشور آی‌پی</string>
+    <string name="jagh_total_usage">مصرف کل</string>
+    <string name="jagh_status">وضعیت</string>
+    <string name="jagh_status_connected">متصل</string>
+    <string name="jagh_status_disconnected">غیرفعال</string>
+    <string name="jagh_footer">نسخه %1$s • پروتکل V2Ray</string>
+    <string name="jagh_credit">کاری از Ali-Mtmd</string>
 </resources>

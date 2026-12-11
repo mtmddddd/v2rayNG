@@ -124,6 +124,14 @@ open class MainActivity : HelperBaseComponentActivity() {
     private fun handleMainAction(action: MainAction) {
         when (action) {
             MainAction.ToggleService -> handleFabAction()
+            MainAction.JaghConnect -> {
+                if (mainViewModel.uiState.value.isRunning) {
+                    LauncherManager.stopService(this)
+                } else {
+                    mainViewModel.jaghConnect()
+                }
+            }
+            MainAction.StartService -> if (mainViewModel.uiState.value.jaghEnabled) requestServiceStart()
             MainAction.TestCurrentServer -> handleLayoutTestClick()
             MainAction.ImportQRcode -> importQRcode()
             MainAction.ImportConfigLocal -> importConfigLocal()

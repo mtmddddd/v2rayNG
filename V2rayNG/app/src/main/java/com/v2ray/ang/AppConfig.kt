@@ -19,6 +19,15 @@ object AppConfig {
     // Default subscription ID for ungrouped servers
     const val DEFAULT_SUBSCRIPTION_ID = "__default_subscription__"
 
+    // Jagh VPN default subscription: configs are fetched from this link,
+    // ping-tested, and the fastest one is connected. No configs are built here.
+    const val JAGH_SUB_URL = "https://raw.githubusercontent.com/barry-far/V2ray-config/main/Sub1.txt"
+    const val JAGH_SUB_REMARKS = "Jagh VPN"
+
+    // Jagh management Worker (hardcoded; not user-editable).
+    const val JAGH_WORKER_URL = "https://jagh.jagh.workers.dev"
+    const val PREF_JAGH_DEVICE_ID = "pref_jagh_device_id"
+
     /** Preferences mapped to MMKV storage. */
     const val PREF_SNIFFING_ENABLED = "pref_sniffing_enabled"
     const val PREF_ROUTE_ONLY_ENABLED = "pref_route_only_enabled"
@@ -211,6 +220,9 @@ object AppConfig {
     const val MSG_SUB_UPDATE_START = 8
     const val MSG_SUB_UPDATE_CANCEL = 81
     const val MSG_SUB_UPDATE_FINISH = 82
+
+    // Daemon -> UI: live proxy speed snapshot for the Jagh home screen grid.
+    const val MSG_SPEED_UPDATE = 91
 
     /** Notification channel IDs and names. */
     // Use a new ID because Android does not let an app raise an existing channel's importance.

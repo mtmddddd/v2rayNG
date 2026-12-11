@@ -16,9 +16,11 @@ import com.v2ray.ang.core.CoreServiceManager
 import com.v2ray.ang.dto.entities.ProfileItem
 import com.v2ray.ang.extension.delay
 import com.v2ray.ang.extension.toSpeedString
+import com.v2ray.ang.helper.MessageHelper
 import com.v2ray.ang.helper.NotificationHelper
 import com.v2ray.ang.ui.mobile.main.MainActivity
 import com.v2ray.ang.util.LogUtil
+import java.io.Serializable
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -34,6 +36,17 @@ object NotificationManager {
     private const val NOTIFICATION_ICON_THRESHOLD = 3000
     private const val QUERY_INTERVAL_MS = 3000L
 
+    /** Latest proxy speed and session totals, published for the main screen grid. */
+    data class SpeedSnapshot(
+        val upBytesPerSec: Double = 0.0,
+        val downBytesPerSec: Double = 0.0,
+        val totalUpBytes: Long = 0L,
+        val totalDownBytes: Long = 0L,
+    ) : Serializable
+
+    private var totalProxyUpBytes = 0L
+    private var totalProxyDownBytes = 0L
+
     private var lastQueryTime = 0L
     private var mBuilder: NotificationCompat.Builder? = null
     private var speedNotificationJob: Job? = null
@@ -48,6 +61,8 @@ object NotificationManager {
         if (speedNotificationJob != null || CoreServiceManager.isRunning() == false) return
 
         var lastZeroSpeed = false
+        totalProxyUpBytes = 0L
+        totalProxyDownBytes = 0L
 
         speedNotificationJob = CoroutineScope(Dispatchers.IO).launch {
             while (isActive) {
@@ -137,6 +152,8 @@ object NotificationManager {
         speedNotificationJob?.cancel()
         speedNotificationJob = null
         mNotificationManager = null
+        totalProxyUpBytes = 0L
+        totalProxyDownBytes = 0L
     }
 
     /**
@@ -148,6 +165,8 @@ object NotificationManager {
             speedNotificationJob = null
             updateNotification("", 0, 0)
         }
+        totalProxyUpBytes = 0L
+        totalProxyDownBytes = 0L
     }
 
     /**
@@ -265,6 +284,19 @@ object NotificationManager {
 
         val proxyTotal = proxyUplink + proxyDownlink
         val directTotal = directUplink + directDownlink
+        totalProxyUpBytes += proxyUplink
+        totalProxyDownBytes += proxyDownlink
+        val snapshot = SpeedSnapshot(
+            upBytesPerSec = proxyUplink / sinceLastQueryInSeconds,
+            downBytesPerSec = proxyDownlink / sinceLastQueryInSeconds,
+            totalUpBytes = totalProxyUpBytes,
+            totalDownBytes = totalProxyDownBytes
+        )
+        // The daemon runs in its own process, so publish the snapshot to the
+        // UI by broadcast (a StateFlow would never reach the UI process).
+        getService()?.let { service ->
+            MessageHelper.sendMsg2UI(service, AppConfig.MSG_SPEED_UPDATE, snapshot)
+        }
         val zeroSpeed = proxyTotal + directTotal == 0L
         if (!zeroSpeed || !lastZeroSpeed) {
             val text = StringBuilder()

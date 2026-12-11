@@ -599,4 +599,20 @@
     <string name="action_more">قلوه</string>
     <string name="action_clear">روفتن</string>
     <string name="connection_connected_tv">منپیز هڌ</string>
+    <!-- Jagh VPN home screen -->
+    <string name="jagh_connect">Connect</string>
+    <string name="jagh_disconnect">Disconnect</string>
+    <string name="jagh_connecting">Connecting…</string>
+    <string name="jagh_ip">IP</string>
+    <string name="jagh_ping">Ping</string>
+    <string name="jagh_upload">Upload</string>
+    <string name="jagh_download">Download</string>
+    <string name="jagh_conn_time">Connection time</string>
+    <string name="jagh_ip_country">IP country</string>
+    <string name="jagh_total_usage">Total usage</string>
+    <string name="jagh_status">Status</string>
+    <string name="jagh_status_connected">Connected</string>
+    <string name="jagh_status_disconnected">Disconnected</string>
+    <string name="jagh_footer">Version %1$s • V2Ray protocol</string>
+    <string name="jagh_credit">کاری از Ali-Mtmd</string>
 </resources>

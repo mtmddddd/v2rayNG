@@ -30,10 +30,13 @@ import com.v2ray.ang.extension.isComplexType
 import com.v2ray.ang.extension.matchesPattern
 import com.v2ray.ang.extension.serializable
 import com.v2ray.ang.handler.AngConfigManager
+import com.v2ray.ang.handler.JaghManager
 import com.v2ray.ang.handler.MmkvManager
 import com.v2ray.ang.handler.SettingsManager
+import com.v2ray.ang.handler.SpeedtestManager
 import com.v2ray.ang.handler.SubscriptionUpdater
 import com.v2ray.ang.helper.MessageHelper
+import com.v2ray.ang.ui.mobile.main.JaghStats
 import com.v2ray.ang.ui.mobile.main.MainAction
 import com.v2ray.ang.ui.mobile.main.MainServiceEvent
 import com.v2ray.ang.ui.mobile.main.MainStatus
@@ -49,10 +52,14 @@ import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.async
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
@@ -65,6 +72,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import java.util.regex.PatternSyntaxException
 
@@ -144,6 +152,9 @@ class MainViewModel(
                 AppConfig.MSG_MEASURE_CONFIG_CANCEL -> MainServiceEvent.MeasureConfigCancelled(requestId)
 
                 AppConfig.MSG_SUB_UPDATE_FINISH -> MainServiceEvent.SubUpdateFinish
+                AppConfig.MSG_SPEED_UPDATE -> safeIntent
+                    .serializable<NotificationManager.SpeedSnapshot>("content")
+                    ?.let { MainServiceEvent.SpeedUpdate(it) }
 
                 else -> null
             }
@@ -211,6 +222,12 @@ class MainViewModel(
 
     private val testRequests = MainTestRequests()
     private var bulkTestJob: Job? = null
+
+    // ---------- Jagh one-button connect ----------
+    private var jaghConnectJob: Job? = null
+    private var jaghStatsJob: Job? = null
+    private var jaghHeartbeatJob: Job? = null
+    private var jaghConnectStartMs: Long = 0L
 
     private val initialPageReady = CompletableDeferred<Unit>()
 
@@ -290,6 +307,19 @@ class MainViewModel(
 
             MainServiceEvent.SubUpdateFinish -> {
                 setupGroupTab(forceRefresh = true)
+            }
+            is MainServiceEvent.SpeedUpdate -> {
+                val snapshot = event.snapshot
+                _uiState.update { state ->
+                    state.copy(
+                        jaghStats = state.jaghStats.copy(
+                            upBytesPerSec = snapshot.upBytesPerSec,
+                            downBytesPerSec = snapshot.downBytesPerSec,
+                            totalUpBytes = snapshot.totalUpBytes,
+                            totalDownBytes = snapshot.totalDownBytes
+                        )
+                    )
+                }
             }
         }
     }
@@ -432,6 +462,9 @@ class MainViewModel(
 
     // ---------- Initialization ----------
     fun initialize() {
+        // Register this install with the Jagh manager (fail open: a failed
+        // report never blocks the app) and refresh the enabled flag.
+        viewModelScope.launch { refreshJaghEnabled() }
         viewModelScope.launch(preloadDispatcher) {
             try {
                 initialPageReady.await()
@@ -1011,6 +1044,181 @@ class MainViewModel(
         testCurrentServerRealPingService("")
     }
 
+    // ---------- Jagh one-button connect ----------
+
+    private data class BestServer(val guid: String, val pingMs: Long?)
+
+    /**
+     * Jagh connect flow: make sure configs exist (fetch the default subscription
+     * when the list is empty), TCP-ping them, pick the fastest, and ask the
+     * Activity to start the service.
+     */
+    fun jaghConnect() {
+        if (uiState.value.isRunning) return
+        if (jaghConnectJob?.isActive == true) return
+        jaghConnectJob = viewModelScope.launch {
+            // Remote kill-switch: refresh the enabled flag first. Fail open
+            // when the Worker is unreachable, so the app still works offline.
+            val enabled = refreshJaghEnabled() ?: uiState.value.jaghEnabled
+            if (!enabled) {
+                _uiState.update { it.copy(jaghEnabled = false) }
+                toast(R.string.jagh_status_disconnected)
+                return@launch
+            }
+            _uiState.update { it.copy(jaghConnecting = true) }
+            try {
+                // The grid needs live speed; make sure the speed polling runs.
+                MmkvManager.encodeSettings(AppConfig.PREF_SPEED_ENABLED, true)
+                val servers = ensureJaghServers()
+                if (servers.isEmpty()) {
+                    toastError(R.string.toast_failure)
+                    return@launch
+                }
+                val best = pickFastestServer(servers)
+                if (best != null) {
+                    updateSelectedGuid(best.guid)
+                    _uiState.update {
+                        it.copy(jaghStats = it.jaghStats.copy(pingMs = best.pingMs))
+                    }
+                }
+                _uiState.update {
+                    it.copy(jaghStartRequestId = UUID.randomUUID().toString())
+                }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (e: Exception) {
+                LogUtil.e(AppConfig.TAG, "Jagh connect failed", e)
+                toastError(R.string.toast_failure)
+            } finally {
+                _uiState.update { it.copy(jaghConnecting = false) }
+            }
+        }
+    }
+
+    /** Servers to connect to: the selected group, or the default subscription when empty. */
+    private suspend fun ensureJaghServers(): List<ServersCache> {
+        if (MmkvManager.decodeAllServerList().isNotEmpty()) {
+            val selected = currentServers()
+            if (selected.isNotEmpty()) return selected
+            return buildServersCache(MmkvManager.decodeAllServerList())
+        }
+        val subId = ensureJaghSubscription() ?: return emptyList()
+        val updated = withContext(ioDispatcher) {
+            val subCache = MmkvManager.decodeSubscriptions().find { it.guid == subId }
+                ?: return@withContext false
+            AngConfigManager.updateConfigViaSub(subCache).configCount > 0
+        }
+        if (!updated) return emptyList()
+        setupGroupTab(forceRefresh = true).join()
+        subscriptionIdChanged(subId)
+        return loadGroup(subId, forceRefresh = true)
+    }
+
+    /** Adds the Jagh default subscription when missing; returns its id. */
+    private fun ensureJaghSubscription(): String? {
+        val existing = MmkvManager.decodeSubscriptions()
+            .find { it.subscription.url == AppConfig.JAGH_SUB_URL }
+        if (existing != null) return existing.guid
+        val item = SubscriptionItem(
+            remarks = AppConfig.JAGH_SUB_REMARKS,
+            url = AppConfig.JAGH_SUB_URL,
+            enabled = true,
+        )
+        MmkvManager.encodeSubscription("", item)
+        return MmkvManager.decodeSubscriptions()
+            .find { it.subscription.url == AppConfig.JAGH_SUB_URL }?.guid
+    }
+
+    /** TCP-connect ping of every server; returns the fastest reachable one. */
+    private suspend fun pickFastestServer(servers: List<ServersCache>): BestServer? {
+        if (servers.isEmpty()) return null
+        val results = withTimeoutOrNull(20_000L) {
+            coroutineScope {
+                val permits = Semaphore(20)
+                servers.map { server ->
+                    async(ioDispatcher) {
+                        var acquired = false
+                        try {
+                            permits.acquire()
+                            acquired = true
+                            val profile = decodeServerConfig(server.guid) ?: return@async null
+                            val host = profile.server?.takeIf { it.isNotBlank() } ?: return@async null
+                            val port = profile.serverPort?.toIntOrNull() ?: return@async null
+                            val ms = SpeedtestManager.socketConnectTime(host, port, timeoutMs = 1200)
+                            if (ms > 0) BestServer(server.guid, ms) else null
+                        } catch (e: Exception) {
+                            null
+                        } finally {
+                            if (acquired) permits.release()
+                        }
+                    }
+                }.awaitAll().filterNotNull()
+            }
+        } ?: emptyList()
+        return results.minByOrNull { it.pingMs }
+            ?: servers.firstOrNull()?.let { BestServer(it.guid, null) }
+    }
+
+    /**
+     * Reports this install to the Jagh manager and returns the remote enabled
+     * flag, or null when the Worker could not be reached (fail open: the
+     * caller keeps the last known value).
+     */
+    private suspend fun refreshJaghEnabled(): Boolean? {
+        val enabled = JaghManager.report()
+        if (enabled != null) {
+            _uiState.update { it.copy(jaghEnabled = enabled) }
+        }
+        return enabled
+    }
+
+    /** Reports to the Jagh manager about every 60s while connected (heartbeat). */
+    private fun startJaghHeartbeat() {
+        jaghHeartbeatJob?.cancel()
+        jaghHeartbeatJob = viewModelScope.launch {
+            while (true) {
+                delay(60_000)
+                val enabled = JaghManager.report()
+                if (enabled != null) {
+                    _uiState.update { it.copy(jaghEnabled = enabled) }
+                }
+            }
+        }
+    }
+
+    /** Ticks the connection timer and refreshes the public IP / country while running. */
+    private fun startJaghStatsTicker() {
+        jaghStatsJob?.cancel()
+        jaghStatsJob = viewModelScope.launch {
+            var ipFetchedAt = 0L
+            while (true) {
+                delay(1000)
+                val seconds = (System.currentTimeMillis() - jaghConnectStartMs) / 1000
+                var ip = uiState.value.jaghStats.ip
+                var country = uiState.value.jaghStats.country
+                val now = System.currentTimeMillis()
+                val retryAfter = if (ip == null) 5_000L else 60_000L
+                if (now - ipFetchedAt > retryAfter) {
+                    ipFetchedAt = now
+                    val info = withContext(ioDispatcher) { SpeedtestManager.getRemoteIPInfo() }
+                    if (info != null) {
+                        ip = info.ipAddress
+                        country = info.country
+                    }
+                }
+                _uiState.update { state ->
+                    state.copy(
+                        jaghStats = state.jaghStats.copy(
+                            ip = ip,
+                            country = country,
+                            connectedSeconds = seconds
+                        )
+                    )
+                }
+            }
+        }
+    }
+
     private fun onTestsFinished(requestId: String) {
         if (testRequests.completeBulk(requestId) == null) return
         resetTestStatus()
@@ -1045,6 +1253,34 @@ class MainViewModel(
     // ---------- Running state ----------
     private fun updateRunningState(running: Boolean, clearTestingText: Boolean = true) {
         if (!running || clearTestingText) testRequests.invalidateCurrent()
+        val wasRunning = uiState.value.isRunning
+        if (running && !wasRunning) {
+            jaghConnectStartMs = System.currentTimeMillis()
+            _uiState.update { state ->
+                state.copy(
+                    jaghStats = state.jaghStats.copy(
+                        ip = null,
+                        country = null,
+                        upBytesPerSec = 0.0,
+                        downBytesPerSec = 0.0,
+                        totalUpBytes = 0L,
+                        totalDownBytes = 0L,
+                        connectedSeconds = 0L
+                    )
+                )
+            }
+            startJaghStatsTicker()
+            startJaghHeartbeat()
+            // Consume the one-shot start request so a later disconnect does
+            // not re-trigger the service start.
+            _uiState.update { it.copy(jaghStartRequestId = null) }
+        } else if (!running && wasRunning) {
+            jaghStatsJob?.cancel()
+            jaghStatsJob = null
+            jaghHeartbeatJob?.cancel()
+            jaghHeartbeatJob = null
+            _uiState.update { it.copy(jaghStats = JaghStats()) }
+        }
         _uiState.update { state ->
             state.copy(
                 isRunning = running,
@@ -1061,6 +1297,9 @@ class MainViewModel(
         selectedGroupLoadJob?.cancel()
         reloadJob?.cancel()
         filterJob?.cancel()
+        jaghConnectJob?.cancel()
+        jaghStatsJob?.cancel()
+        jaghHeartbeatJob?.cancel()
         cancelAllPing()
         unregisterServiceReceiver()
         super.onCleared()

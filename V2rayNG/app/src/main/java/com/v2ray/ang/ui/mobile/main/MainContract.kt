@@ -6,6 +6,7 @@ import com.v2ray.ang.dto.GroupMapItem
 import com.v2ray.ang.dto.LocateTarget
 import com.v2ray.ang.dto.RealPingResult
 import com.v2ray.ang.dto.entities.ProfileItem
+import com.v2ray.ang.handler.NotificationManager
 import java.util.UUID
 
 /** Locale-neutral state formatted only when it reaches the main UI. */
@@ -16,6 +17,18 @@ sealed interface MainStatus {
     data class TestProgress(val progress: String) : MainStatus
     data class ConnectionTest(val result: ConnectionTestResult) : MainStatus
 }
+
+/** Live values shown on the Jagh home screen grid. */
+data class JaghStats(
+    val ip: String? = null,
+    val country: String? = null,
+    val pingMs: Long? = null,
+    val upBytesPerSec: Double = 0.0,
+    val downBytesPerSec: Double = 0.0,
+    val totalUpBytes: Long = 0L,
+    val totalDownBytes: Long = 0L,
+    val connectedSeconds: Long = 0L,
+)
 
 /**
  * Main UI state
@@ -31,7 +44,14 @@ data class MainUiState(
     val locateTarget: LocateTarget? = null,
     val confirmRemove: Boolean = false,
     val doubleColumnDisplay: Boolean = false,
-    val shareQRCodeBitmap: Bitmap? = null
+    val shareQRCodeBitmap: Bitmap? = null,
+    /** True while the Jagh connect flow (fetch + ping-test) is running. */
+    val jaghConnecting: Boolean = false,
+    /** Set to a fresh id when the service should be started; the UI consumes it once. */
+    val jaghStartRequestId: String? = null,
+    val jaghStats: JaghStats = JaghStats(),
+    /** False when the Jagh manager disabled the app; the connect button must not start the VPN. */
+    val jaghEnabled: Boolean = true
 )
 
 /**
@@ -41,6 +61,10 @@ sealed interface MainAction {
     data object Initialize : MainAction
     data object RefreshGroups : MainAction
     data object ToggleService : MainAction
+    /** Jagh one-button connect: fetch + ping-test + pick fastest, then start. */
+    data object JaghConnect : MainAction
+    /** Start the VPN service (requested by the ViewModel after picking a server). */
+    data object StartService : MainAction
     data object TestCurrentServer : MainAction
     data object TestAllServers : MainAction
     data object TestRealAllServers : MainAction
@@ -91,6 +115,8 @@ sealed class MainServiceEvent {
     data class MeasureConfigFinish(val requestId: String) : MainServiceEvent()
     data class MeasureConfigCancelled(val requestId: String) : MainServiceEvent()
     data object SubUpdateFinish : MainServiceEvent()
+    /** Live proxy speed snapshot from the daemon (see MSG_SPEED_UPDATE). */
+    data class SpeedUpdate(val snapshot: NotificationManager.SpeedSnapshot) : MainServiceEvent()
 }
 
 /** Main-thread request ownership; a late reply must not complete a newer test. */
