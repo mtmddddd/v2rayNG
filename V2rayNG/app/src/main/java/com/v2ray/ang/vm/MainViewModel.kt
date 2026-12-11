@@ -1159,7 +1159,7 @@ class MainViewModel(
                 }.awaitAll().filterNotNull()
             }
         } ?: emptyList()
-        return results.minByOrNull { it.pingMs }
+        return results.minByOrNull { it.pingMs ?: Long.MAX_VALUE }
             ?: servers.firstOrNull()?.let { BestServer(it.guid, null) }
     }
 
