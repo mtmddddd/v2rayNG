@@ -15,6 +15,7 @@ import androidx.lifecycle.viewModelScope
 import androidx.lifecycle.viewmodel.CreationExtras
 import com.v2ray.ang.AppConfig
 import com.v2ray.ang.R
+import com.v2ray.ang.core.LauncherManager
 import com.v2ray.ang.dto.ConnectionTestResult
 import com.v2ray.ang.dto.GroupMapItem
 import com.v2ray.ang.dto.LocateTarget
@@ -230,6 +231,23 @@ class MainViewModel(
     private var jaghStatsJob: Job? = null
     private var jaghHeartbeatJob: Job? = null
     private var jaghConnectStartMs: Long = 0L
+    private val jaghRefreshMutex = Mutex()
+    /** Last TCP-ping ranking, fastest first; the connect flow and the change-config button share it. */
+    private var jaghRanked: List<BestServer> = emptyList()
+    /** Index into [jaghRanked] of the currently selected / connected config. */
+    private var jaghRankIndex: Int = 0
+    /** True while a Jagh start (connect or change-config) is waiting on the service. */
+    private var jaghStartInFlight: Boolean = false
+    /** Failover attempts used for the current Jagh start. */
+    private var jaghFailoverAttempts: Int = 0
+    /** True while the user wants to stay connected; false after they disconnect or the app is disabled. */
+    private var jaghShouldStayConnected: Boolean = false
+    /** Pending auto-reconnect after an unexpected stop; cancelled on a clean disconnect or a new start. */
+    private var jaghReconnectJob: Job? = null
+    /** Auto-reconnect attempts used since the last successful connection. */
+    private var jaghReconnectTries: Int = 0
+    /** True while a change-config restart is in flight, so its stop is not mistaken for a drop. */
+    private var jaghSwitchingConfig: Boolean = false
 
     private val initialPageReady = CompletableDeferred<Unit>()
 
@@ -240,6 +258,14 @@ class MainViewModel(
         registerServiceReceiver()
         collectServiceEvents()
         setupGroupTab()
+        // Jagh: refresh the subscriptions from the sub Worker every time the
+        // app opens, then ping-test immediately so the Ping box already shows
+        // the best ping before the user taps connect. Runs in the background
+        // and never blocks the UI; any failure falls back to saved configs.
+        viewModelScope.launch {
+            refreshJaghSubscriptions()
+            pingJaghOnOpen()
+        }
     }
 
     private fun collectServiceEvents() {
@@ -260,10 +286,15 @@ class MainViewModel(
             }
 
             is MainServiceEvent.StateStartFailure -> {
-                if (!event.message.isNullOrBlank()) {
-                    toastError(event.message)
-                } else {
-                    toastError(R.string.toast_services_failure)
+                // A Jagh start that failed is retried on the next config in
+                // the ping ranking instead of stopping with an error; only
+                // the final failure shows a toast.
+                if (!tryJaghFailover()) {
+                    if (!event.message.isNullOrBlank()) {
+                        toastError(event.message)
+                    } else {
+                        toastError(R.string.toast_services_failure)
+                    }
                 }
                 updateRunningState(false)
             }
@@ -450,6 +481,7 @@ class MainViewModel(
 
             MainAction.Exit,
             MainAction.JaghConnect,
+            MainAction.JaghChangeConfig,
             MainAction.StartService,
             MainAction.ToggleService,
             MainAction.TestCurrentServer,
@@ -1053,9 +1085,9 @@ class MainViewModel(
     private data class BestServer(val guid: String, val pingMs: Long?)
 
     /**
-     * Jagh connect flow: make sure configs exist (fetch the default subscription
-     * when the list is empty), TCP-ping them, pick the fastest, and ask the
-     * Activity to start the service.
+     * Jagh connect flow: refresh the subscriptions from the sub Worker,
+     * TCP-ping the configs, pick the fastest, and ask the Activity to start
+     * the service. A failed start is retried on the next config (failover).
      */
     fun jaghConnect() {
         if (uiState.value.isRunning) return
@@ -1065,7 +1097,7 @@ class MainViewModel(
             // when the Worker is unreachable, so the app still works offline.
             val enabled = refreshJaghEnabled() ?: uiState.value.jaghEnabled
             if (!enabled) {
-                _uiState.update { it.copy(jaghEnabled = false) }
+                applyJaghEnabled(false)
                 toast(R.string.jagh_status_disconnected)
                 return@launch
             }
@@ -1078,16 +1110,13 @@ class MainViewModel(
                     toastError(R.string.toast_failure)
                     return@launch
                 }
-                val best = pickFastestServer(servers)
-                if (best != null) {
-                    updateSelectedGuid(best.guid)
-                    _uiState.update {
-                        it.copy(jaghStats = it.jaghStats.copy(pingMs = best.pingMs))
-                    }
-                }
-                _uiState.update {
-                    it.copy(jaghStartRequestId = UUID.randomUUID().toString())
-                }
+                jaghRanked = rankServers(servers)
+                jaghRankIndex = 0
+                jaghFailoverAttempts = 0
+                jaghShouldStayConnected = true
+                jaghReconnectTries = 0
+                jaghReconnectJob?.cancel()
+                startRankedServer(0)
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (e: Exception) {
@@ -1099,43 +1128,227 @@ class MainViewModel(
         }
     }
 
-    /** Servers to connect to: the selected group, or the default subscription when empty. */
-    private suspend fun ensureJaghServers(): List<ServersCache> {
-        if (MmkvManager.decodeAllServerList().isNotEmpty()) {
-            val selected = currentServers()
-            if (selected.isNotEmpty()) return selected
-            return buildServersCache(MmkvManager.decodeAllServerList())
+    /**
+     * Switches to the next config in the ping ranking while connected. The
+     * selected server is changed first, then the running service is
+     * restarted, which reads the new selection. No-op when not connected or
+     * when the ranking holds fewer than two configs.
+     */
+    fun jaghChangeConfig() {
+        if (!uiState.value.isRunning) return
+        if (jaghRanked.size < 2) return
+        val next = (jaghRankIndex + 1) % jaghRanked.size
+        jaghSwitchingConfig = true
+        jaghStartInFlight = true
+        jaghFailoverAttempts = 0
+        jaghRankIndex = next
+        val target = jaghRanked[next]
+        updateSelectedGuid(target.guid)
+        _uiState.update {
+            it.copy(jaghStats = it.jaghStats.copy(pingMs = target.pingMs))
         }
-        val subId = ensureJaghSubscription() ?: return emptyList()
-        val updated = withContext(ioDispatcher) {
-            val subCache = MmkvManager.decodeSubscriptions().find { it.guid == subId }
-                ?: return@withContext false
-            AngConfigManager.updateConfigViaSub(subCache).configCount > 0
-        }
-        if (!updated) return emptyList()
-        setupGroupTab(forceRefresh = true).join()
-        subscriptionIdChanged(subId)
-        return loadGroup(subId, forceRefresh = true)
+        LauncherManager.restartService(app)
     }
 
-    /** Adds the Jagh default subscription when missing; returns its id. */
-    private fun ensureJaghSubscription(): String? {
+    /** Called by the Activity before a user-initiated disconnect or exit. */
+    fun jaghUserDisconnect() {
+        jaghShouldStayConnected = false
+        jaghStartInFlight = false
+        jaghReconnectJob?.cancel()
+        jaghReconnectTries = 0
+    }
+
+    /**
+     * Starts the ranked config at [index]: selects it, shows its ping, and
+     * issues a one-shot start request for the Activity. Also cancels any
+     * pending auto-reconnect so the two paths never start twice.
+     */
+    private fun startRankedServer(index: Int) {
+        val target = jaghRanked.getOrNull(index) ?: return
+        jaghRankIndex = index
+        jaghStartInFlight = true
+        jaghReconnectJob?.cancel()
+        updateSelectedGuid(target.guid)
+        _uiState.update {
+            it.copy(
+                jaghStats = it.jaghStats.copy(pingMs = target.pingMs),
+                jaghRankedCount = jaghRanked.size,
+                jaghStartRequestId = UUID.randomUUID().toString()
+            )
+        }
+    }
+
+    /**
+     * Retries a failed Jagh start on the next config in the ping ranking.
+     * Returns true when a retry was started (the caller then skips its own
+     * failure toast); false when there is nothing left to try.
+     */
+    private fun tryJaghFailover(): Boolean {
+        if (!jaghStartInFlight) return false
+        if (jaghFailoverAttempts >= MAX_JAGH_FAILOVER_ATTEMPTS) {
+            jaghStartInFlight = false
+            jaghSwitchingConfig = false
+            return false
+        }
+        val next = jaghRankIndex + 1
+        if (next >= jaghRanked.size) {
+            jaghStartInFlight = false
+            jaghSwitchingConfig = false
+            return false
+        }
+        jaghFailoverAttempts++
+        LogUtil.e(AppConfig.TAG, "Jagh start failed, trying next config (attempt $jaghFailoverAttempts)")
+        startRankedServer(next)
+        return true
+    }
+
+    /**
+     * Ping-tests the saved configs right after the launch refresh, so the
+     * Ping box already shows the best ping before the user taps connect.
+     * Only refreshes the ranking and the displayed ping; it never changes
+     * the selected server.
+     */
+    private suspend fun pingJaghOnOpen() {
+        if (uiState.value.isRunning) return
+        try {
+            val servers = jaghServers().ifEmpty {
+                if (MmkvManager.decodeAllServerList().isNotEmpty()) {
+                    buildServersCache(MmkvManager.decodeAllServerList())
+                } else {
+                    return
+                }
+            }
+            val ranked = rankServers(servers)
+            if (ranked.isEmpty()) return
+            jaghRanked = ranked
+            jaghRankIndex = 0
+            _uiState.update {
+                it.copy(
+                    jaghStats = it.jaghStats.copy(pingMs = ranked.first().pingMs),
+                    jaghRankedCount = ranked.size
+                )
+            }
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (e: Exception) {
+            LogUtil.e(AppConfig.TAG, "Jagh ping on open failed", e)
+        }
+    }
+
+    /** Servers to connect to: refresh the subscriptions first so every
+     * connect uses fresh configs, then fall back to the saved list when the
+     * refresh fails (fail open). */
+    private suspend fun ensureJaghServers(): List<ServersCache> {
+        refreshJaghSubscriptions()
+        val servers = jaghServers()
+        if (servers.isNotEmpty()) return servers
+        if (MmkvManager.decodeAllServerList().isNotEmpty()) {
+            return buildServersCache(MmkvManager.decodeAllServerList())
+        }
+        return emptyList()
+    }
+
+    /**
+     * Refreshes every Jagh subscription from the sub-link Worker. The Worker
+     * returns only the list of links; each link is fetched directly (the
+     * configs never pass through Cloudflare). Returns the ids of the
+     * subscriptions that fetched configs. Fail open: any failure leaves the
+     * saved servers untouched, so the app can still connect offline.
+     * Concurrent refreshes share one in-flight run. Subscriptions for links
+     * the Worker no longer lists are removed, so dead configs disappear.
+     */
+    private suspend fun refreshJaghSubscriptions(): List<String> {
+        return jaghRefreshMutex.withLock {
+            try {
+                // An empty Worker list is treated like an unreachable Worker:
+                // deleting every config on an empty response would be too
+                // destructive for a likely misconfiguration.
+                val links = JaghManager.fetchSubLinks()?.takeIf { it.isNotEmpty() }
+                    ?: fallbackJaghLinks()
+                if (links.isEmpty()) return@withLock emptyList()
+                val updatedIds = mutableListOf<String>()
+                for (link in links.distinct()) {
+                    val subId = ensureJaghSubscriptionForLink(link) ?: continue
+                    val result = withContext(ioDispatcher) {
+                        val subCache = MmkvManager.decodeSubscriptions().find { it.guid == subId }
+                            ?: return@withContext null
+                        AngConfigManager.updateConfigViaSub(subCache)
+                    } ?: continue
+                    if (result.configCount > 0) updatedIds.add(subId)
+                    // Tell the management Worker how many configs this link
+                    // yielded, so the page can show sub health. Best effort.
+                    viewModelScope.launch { JaghManager.reportLinkHealth(link, result.configCount) }
+                }
+                // Drop Jagh subscriptions whose link is not in the current
+                // list. When the Worker did not answer, the fallback list is
+                // the saved set, so nothing is dropped.
+                for (sub in MmkvManager.decodeSubscriptions()) {
+                    if (sub.subscription.remarks == AppConfig.JAGH_SUB_REMARKS &&
+                        sub.subscription.url !in links
+                    ) {
+                        MmkvManager.removeSubscription(sub.guid)
+                    }
+                }
+                if (updatedIds.isNotEmpty()) {
+                    setupGroupTab(forceRefresh = true).join()
+                    subscriptionIdChanged(updatedIds.first())
+                }
+                updatedIds
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (e: Exception) {
+                LogUtil.e(AppConfig.TAG, "Jagh subscription refresh failed", e)
+                emptyList()
+            }
+        }
+    }
+
+    /**
+     * Links to use when the sub Worker cannot be reached: the subscriptions
+     * already saved on the device, or the built-in link when this is a fresh
+     * install with nothing saved yet.
+     */
+    private fun fallbackJaghLinks(): List<String> {
+        val saved = MmkvManager.decodeSubscriptions()
+            .filter { it.subscription.remarks == AppConfig.JAGH_SUB_REMARKS }
+            .map { it.subscription.url }
+            .filter { it.isNotBlank() }
+        if (saved.isNotEmpty()) return saved
+        return listOf(AppConfig.JAGH_SUB_URL)
+    }
+
+    /** Adds the subscription for one sub link when missing; returns its id. */
+    private fun ensureJaghSubscriptionForLink(url: String): String? {
         val existing = MmkvManager.decodeSubscriptions()
-            .find { it.subscription.url == AppConfig.JAGH_SUB_URL }
+            .find { it.subscription.url == url }
         if (existing != null) return existing.guid
         val item = SubscriptionItem(
             remarks = AppConfig.JAGH_SUB_REMARKS,
-            url = AppConfig.JAGH_SUB_URL,
+            url = url,
             enabled = true,
         )
         MmkvManager.encodeSubscription("", item)
         return MmkvManager.decodeSubscriptions()
-            .find { it.subscription.url == AppConfig.JAGH_SUB_URL }?.guid
+            .find { it.subscription.url == url }?.guid
     }
 
-    /** TCP-connect ping of every server; returns the fastest reachable one. */
-    private suspend fun pickFastestServer(servers: List<ServersCache>): BestServer? {
-        if (servers.isEmpty()) return null
+    /** All saved servers of the Jagh subscriptions, in subscription order. */
+    private suspend fun jaghServers(): List<ServersCache> {
+        val jaghSubIds = MmkvManager.decodeSubscriptions()
+            .filter { it.subscription.remarks == AppConfig.JAGH_SUB_REMARKS }
+            .map { it.guid }
+        if (jaghSubIds.isEmpty()) return emptyList()
+        val guids = jaghSubIds.flatMap { getServerGuidList(it) }
+        return buildServersCache(guids)
+    }
+
+    /**
+     * TCP-connect ping of every server; returns the ranking, fastest first.
+     * Servers that do not answer keep their order at the end with a null
+     * ping, so the list is never empty when servers exist.
+     */
+    private suspend fun rankServers(servers: List<ServersCache>): List<BestServer> {
+        if (servers.isEmpty()) return emptyList()
         val results = withTimeoutOrNull(20_000L) {
             coroutineScope {
                 val permits = Semaphore(20)
@@ -1159,8 +1372,9 @@ class MainViewModel(
                 }.awaitAll().filterNotNull()
             }
         } ?: emptyList()
-        return results.minByOrNull { it.pingMs ?: Long.MAX_VALUE }
-            ?: servers.firstOrNull()?.let { BestServer(it.guid, null) }
+        val ranked = results.sortedBy { it.pingMs ?: Long.MAX_VALUE }
+        if (ranked.isNotEmpty()) return ranked
+        return servers.map { BestServer(it.guid, null) }
     }
 
     /**
@@ -1171,9 +1385,25 @@ class MainViewModel(
     private suspend fun refreshJaghEnabled(): Boolean? {
         val enabled = JaghManager.report()
         if (enabled != null) {
-            _uiState.update { it.copy(jaghEnabled = enabled) }
+            applyJaghEnabled(enabled)
         }
         return enabled
+    }
+
+    /**
+     * Applies the remote enabled flag. When the app is disabled while
+     * connected, the VPN is stopped at once; the auto-reconnect is also
+     * cancelled so it cannot fight the disable.
+     */
+    private fun applyJaghEnabled(enabled: Boolean) {
+        _uiState.update { it.copy(jaghEnabled = enabled) }
+        if (!enabled) {
+            jaghShouldStayConnected = false
+            jaghReconnectJob?.cancel()
+            if (uiState.value.isRunning) {
+                LauncherManager.stopService(app)
+            }
+        }
     }
 
     /** Reports to the Jagh manager about every 60s while connected (heartbeat). */
@@ -1184,9 +1414,23 @@ class MainViewModel(
                 delay(60_000)
                 val enabled = JaghManager.report()
                 if (enabled != null) {
-                    _uiState.update { it.copy(jaghEnabled = enabled) }
+                    applyJaghEnabled(enabled)
                 }
             }
+        }
+    }
+
+    /** Reconnects after an unexpected stop, up to a small retry limit. */
+    private fun scheduleJaghReconnect() {
+        if (!uiState.value.jaghEnabled) return
+        if (jaghReconnectTries >= MAX_JAGH_RECONNECT_TRIES) return
+        jaghReconnectJob?.cancel()
+        jaghReconnectJob = viewModelScope.launch {
+            delay(JAGH_RECONNECT_DELAY_MS)
+            if (!jaghShouldStayConnected || jaghSwitchingConfig) return@launch
+            if (uiState.value.isRunning || !uiState.value.jaghEnabled) return@launch
+            jaghReconnectTries++
+            jaghConnect()
         }
     }
 
@@ -1260,6 +1504,10 @@ class MainViewModel(
         val wasRunning = uiState.value.isRunning
         if (running && !wasRunning) {
             jaghConnectStartMs = System.currentTimeMillis()
+            jaghStartInFlight = false
+            jaghSwitchingConfig = false
+            jaghReconnectJob?.cancel()
+            jaghReconnectTries = 0
             _uiState.update { state ->
                 state.copy(
                     jaghStats = state.jaghStats.copy(
@@ -1284,6 +1532,13 @@ class MainViewModel(
             jaghHeartbeatJob?.cancel()
             jaghHeartbeatJob = null
             _uiState.update { it.copy(jaghStats = JaghStats()) }
+            // Jagh: an unexpected stop while the user wants to stay
+            // connected reconnects automatically (bounded retries). A stop
+            // during a change-config restart is not a drop: the restart
+            // brings the service back and cancels the pending reconnect.
+            if (jaghShouldStayConnected && !jaghSwitchingConfig) {
+                scheduleJaghReconnect()
+            }
         }
         _uiState.update { state ->
             state.copy(
@@ -1304,6 +1559,7 @@ class MainViewModel(
         jaghConnectJob?.cancel()
         jaghStatsJob?.cancel()
         jaghHeartbeatJob?.cancel()
+        jaghReconnectJob?.cancel()
         cancelAllPing()
         unregisterServiceReceiver()
         super.onCleared()
@@ -1444,5 +1700,11 @@ class MainViewModel(
     private companion object {
         const val SEARCH_QUERY_KEY = "main_search_query"
         const val TEST_RESULT_FLUSH_INTERVAL_MS = 500L
+        /** Failover attempts per Jagh start (connect or change-config). */
+        const val MAX_JAGH_FAILOVER_ATTEMPTS = 3
+        /** Auto-reconnect attempts after an unexpected stop. */
+        const val MAX_JAGH_RECONNECT_TRIES = 3
+        /** Delay before an auto-reconnect attempt. */
+        const val JAGH_RECONNECT_DELAY_MS = 5_000L
     }
 }

@@ -615,4 +615,5 @@
     <string name="jagh_status_disconnected">غیرفعال</string>
     <string name="jagh_footer">نسخه %1$s • پروتکل V2Ray</string>
     <string name="jagh_credit">کاری از Ali-Mtmd</string>
+    <string name="jagh_change_config">تعویض کانفیگ</string>
 </resources>

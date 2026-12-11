@@ -5,6 +5,7 @@ import android.content.Context
 import androidx.work.Configuration
 import androidx.work.WorkManager
 import com.v2ray.ang.AppConfig.ANG_PACKAGE
+import com.v2ray.ang.enums.Language
 import com.v2ray.ang.handler.AppLocaleManager
 import com.v2ray.ang.handler.MmkvManager
 import com.v2ray.ang.handler.SettingsManager
@@ -38,6 +39,12 @@ class AngApplication : Application() {
         MmkvManager.initialize(this)
 
         AppLocaleManager.initialize(this)
+
+        // Jagh VPN is a Persian-only app: always use Persian so every screen
+        // shows Persian strings regardless of the device language.
+        if (MmkvManager.decodeSettingsString(AppConfig.PREF_LANGUAGE) != Language.PERSIAN.code) {
+            AppLocaleManager.setApplicationLanguage(Language.PERSIAN.code)
+        }
 
         // Initialize WorkManager with the custom configuration
         WorkManager.initialize(this, workManagerConfiguration)

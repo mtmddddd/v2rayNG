@@ -613,4 +613,5 @@
     <string name="jagh_status_disconnected">Disconnected</string>
     <string name="jagh_footer">Version %1$s • V2Ray protocol</string>
     <string name="jagh_credit">کاری از Ali-Mtmd</string>
+    <string name="jagh_change_config">Change config</string>
 </resources>

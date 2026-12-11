@@ -14,15 +14,22 @@ import java.util.UUID
 import java.util.concurrent.TimeUnit
 
 /**
- * Client for the Jagh management Worker (https://jagh.jagh.workers.dev).
+ * Client for the Jagh Workers.
  *
- * The Worker URL is hardcoded and not user-editable. The app only calls
+ * Management Worker (https://jagh.jagh.workers.dev): the app only calls
  * POST /api/report (install registration + heartbeat); the reply carries the
  * remote enabled flag, so no separate status call is needed. It never calls
  * /api/stats or /api/toggle — those are for the management page only.
+ * POST /api/link-health reports how many configs the app downloaded from
+ * each sub link, so the management page can show sub health.
+ *
+ * Sub Worker (https://jagh-sub.jagh.workers.dev): GET / returns only the
+ * list of subscription links ({"links": [...]}). The app downloads the
+ * configs directly from those links; it never asks the Worker for config
+ * contents, so no config traffic passes through Cloudflare.
  *
  * Fail open: every call returns null on any failure (no network, timeout,
- * non-2xx, bad JSON) and never throws, so the app keeps working when the
+ * non-2xx, bad JSON) and never throws, so the app keeps working when a
  * Worker is unreachable. Only an explicit enabled=false blocks connecting.
  * All calls run on Dispatchers.IO with short timeouts, never on the main thread.
  */
@@ -86,6 +93,66 @@ object JaghManager {
         } catch (e: Exception) {
             LogUtil.e(AppConfig.TAG, "Jagh Worker reply was not JSON", e)
             null
+        }
+    }
+
+    /**
+     * GET the sub-link list from the Jagh sub Worker. Returns the links in
+     * the order the management page lists them, or null when the Worker could
+     * not be reached or answered unexpectedly (fail open: the caller falls
+     * back to the saved subscriptions).
+     */
+    suspend fun fetchSubLinks(): List<String>? =
+        withContext(Dispatchers.IO) {
+            try {
+                val request = Request.Builder()
+                    .url("${AppConfig.JAGH_SUB_WORKER_URL}/")
+                    .get()
+                    .build()
+                client.newCall(request).execute().use { response ->
+                    if (!response.isSuccessful) return@withContext null
+                    val text = response.body?.string() ?: return@withContext null
+                    val links = JSONObject(text).optJSONArray("links") ?: return@withContext null
+                    val result = mutableListOf<String>()
+                    for (i in 0 until links.length()) {
+                        val link = links.optString(i).trim()
+                        if (link.startsWith("http://") || link.startsWith("https://")) {
+                            result.add(link)
+                        }
+                    }
+                    result
+                }
+            } catch (e: Exception) {
+                LogUtil.e(AppConfig.TAG, "Jagh sub-link fetch failed", e)
+                null
+            }
+        }
+
+    /**
+     * POST /api/link-health with {link, config_count}: tells the management
+     * Worker how many configs the app downloaded from one sub link, so the
+     * management page can show sub health. Fire-and-forget: the result is
+     * ignored and any failure is only logged.
+     */
+    suspend fun reportLinkHealth(link: String, configCount: Int) {
+        withContext(Dispatchers.IO) {
+            try {
+                val body = JSONObject().apply {
+                    put("link", link)
+                    put("config_count", configCount)
+                }.toString().toRequestBody(JSON)
+                val request = Request.Builder()
+                    .url("${AppConfig.JAGH_WORKER_URL}/api/link-health")
+                    .post(body)
+                    .build()
+                client.newCall(request).execute().use { response ->
+                    if (!response.isSuccessful) {
+                        LogUtil.e(AppConfig.TAG, "Jagh link-health report failed: ${response.code}")
+                    }
+                }
+            } catch (e: Exception) {
+                LogUtil.e(AppConfig.TAG, "Jagh link-health report failed", e)
+            }
         }
     }
 }

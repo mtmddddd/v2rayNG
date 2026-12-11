@@ -13,8 +13,10 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
@@ -35,6 +37,7 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
@@ -43,6 +46,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.core.os.ConfigurationCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.v2ray.ang.BuildConfig
 import com.v2ray.ang.R
@@ -51,14 +55,15 @@ import com.v2ray.ang.extension.toTrafficString
 import com.v2ray.ang.ui.mobile.main.JaghStats
 import com.v2ray.ang.ui.mobile.main.MainAction
 import com.v2ray.ang.vm.MainViewModel
+import java.util.Locale
 
 private val JaghCyan = Color(0xFF00E5FF)
 private val JaghPink = Color(0xFFFF0099)
 private val JaghCardBackground = Color(0xFF14131A)
 
 /**
- * Jagh VPN home screen: exactly the mockup — one big connect button, a
- * 2-per-row info grid, and the credit line. Nothing else.
+ * Jagh VPN home screen: one big connect button, a small change-config button
+ * under it, a 2-per-row info grid, and the credit line. Nothing else.
  */
 @Composable
 fun JaghHomeScreen(
@@ -71,6 +76,9 @@ fun JaghHomeScreen(
     val connecting = uiState.jaghConnecting
     val enabled = uiState.jaghEnabled
     val startRequestId = uiState.jaghStartRequestId
+    val rankedCount = uiState.jaghRankedCount
+    val displayLocale = ConfigurationCompat.getLocales(LocalConfiguration.current).get(0)
+        ?: Locale.getDefault()
 
     LaunchedEffect(startRequestId, isRunning) {
         if (startRequestId != null && !isRunning) {
@@ -84,6 +92,11 @@ fun JaghHomeScreen(
         modifier = Modifier
             .fillMaxSize()
             .background(background)
+            // The activity is edge-to-edge, so the content draws behind the
+            // status and navigation bars; keep the header below the status
+            // bar instead of letting it sit high under it.
+            .statusBarsPadding()
+            .navigationBarsPadding()
             .verticalScroll(rememberScrollState())
             .padding(horizontal = 20.dp, vertical = 20.dp),
         horizontalAlignment = Alignment.CenterHorizontally
@@ -96,8 +109,13 @@ fun JaghHomeScreen(
             enabled = enabled,
             onClick = { onAction(MainAction.JaghConnect) }
         )
-        Spacer(modifier = Modifier.height(28.dp))
-        JaghInfoGrid(stats = stats, isRunning = isRunning)
+        Spacer(modifier = Modifier.height(16.dp))
+        JaghChangeConfigButton(
+            enabled = isRunning && rankedCount > 1 && !connecting,
+            onClick = { onAction(MainAction.JaghChangeConfig) }
+        )
+        Spacer(modifier = Modifier.height(20.dp))
+        JaghInfoGrid(stats = stats, isRunning = isRunning, displayLocale = displayLocale)
         Spacer(modifier = Modifier.height(24.dp))
         Text(
             text = stringResource(R.string.jagh_footer, BuildConfig.VERSION_NAME),
@@ -207,6 +225,33 @@ private fun JaghConnectButton(
     }
 }
 
+/** Small discreet button under the connect button: switches to the next config in the ping ranking. */
+@Composable
+private fun JaghChangeConfigButton(
+    enabled: Boolean,
+    onClick: () -> Unit,
+) {
+    Box(
+        contentAlignment = Alignment.Center,
+        modifier = Modifier
+            .height(44.dp)
+            .border(1.dp, Brush.linearGradient(listOf(JaghCyan, JaghPink)), RoundedCornerShape(22.dp))
+            .background(
+                color = if (enabled) JaghCardBackground else Color(0xFF0A0A0F),
+                shape = RoundedCornerShape(22.dp)
+            )
+            .clickable(enabled = enabled, onClick = onClick)
+            .padding(horizontal = 22.dp)
+    ) {
+        Text(
+            text = stringResource(R.string.jagh_change_config),
+            color = if (enabled) JaghCyan else Color.Gray,
+            fontSize = 15.sp,
+            fontWeight = FontWeight.Bold
+        )
+    }
+}
+
 /** Power symbol drawn with canvas: an arc with a gap at the top plus a vertical line. */
 @Composable
 private fun JaghPowerIcon(modifier: Modifier = Modifier, enabled: Boolean = true) {
@@ -247,7 +292,7 @@ private fun JaghPowerIcon(modifier: Modifier = Modifier, enabled: Boolean = true
 }
 
 @Composable
-private fun JaghInfoGrid(stats: JaghStats, isRunning: Boolean) {
+private fun JaghInfoGrid(stats: JaghStats, isRunning: Boolean, displayLocale: Locale) {
     val borderBrush = Brush.linearGradient(listOf(JaghCyan, JaghPink))
     Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
         Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
@@ -287,7 +332,7 @@ private fun JaghInfoGrid(stats: JaghStats, isRunning: Boolean) {
             )
             JaghInfoCard(
                 label = stringResource(R.string.jagh_ip_country),
-                value = stats.country ?: "--",
+                value = formatJaghCountry(stats.country, displayLocale),
                 borderBrush = borderBrush,
                 modifier = Modifier.weight(1f)
             )
@@ -349,4 +394,28 @@ private fun formatDuration(totalSeconds: Long): String {
     val minutes = (totalSeconds % 3600) / 60
     val seconds = totalSeconds % 60
     return "%02d:%02d:%02d".format(hours, minutes, seconds)
+}
+
+/**
+ * Shows the full country name with its flag emoji. The IP lookup usually
+ * returns a two-letter country code (for example "DE"); the name is resolved
+ * in the given locale and the flag is built from regional indicator symbols.
+ * A value that is already a name (or anything else) is shown as-is.
+ */
+internal fun formatJaghCountry(raw: String?, locale: Locale): String {
+    if (raw.isNullOrBlank()) return "--"
+    val code = raw.trim().uppercase(locale)
+    if (code.length == 2 && code.all { it in 'A'..'Z' }) {
+        val flag = code.map { ch ->
+            String(Character.toChars(0x1F1E6 + (ch - 'A')))
+        }.joinToString("")
+        val name = try {
+            Locale("", code).getDisplayCountry(locale)
+                .takeIf { it.isNotBlank() && !it.equals(code, ignoreCase = true) }
+        } catch (_: Exception) {
+            null
+        }
+        return if (name != null) "$flag $name" else "$flag $code"
+    }
+    return raw
 }

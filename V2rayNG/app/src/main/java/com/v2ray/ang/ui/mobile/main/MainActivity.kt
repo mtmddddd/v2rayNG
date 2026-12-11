@@ -126,11 +126,13 @@ open class MainActivity : HelperBaseComponentActivity() {
             MainAction.ToggleService -> handleFabAction()
             MainAction.JaghConnect -> {
                 if (mainViewModel.uiState.value.isRunning) {
+                    mainViewModel.jaghUserDisconnect()
                     LauncherManager.stopService(this)
                 } else {
                     mainViewModel.jaghConnect()
                 }
             }
+            MainAction.JaghChangeConfig -> mainViewModel.jaghChangeConfig()
             MainAction.StartService -> if (mainViewModel.uiState.value.jaghEnabled) requestServiceStart()
             MainAction.TestCurrentServer -> handleLayoutTestClick()
             MainAction.ImportQRcode -> importQRcode()
@@ -139,6 +141,7 @@ open class MainActivity : HelperBaseComponentActivity() {
             MainAction.RestartService -> LauncherManager.restartServiceOrStart(this, ::requestServiceStart)
             MainAction.LocateSelectedServer -> mainViewModel.triggerLocateSelectedServer()
             MainAction.Exit -> {
+                mainViewModel.jaghUserDisconnect()
                 LauncherManager.stopService(this)
                 finishAndRemoveTask()
             }

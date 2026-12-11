@@ -26,6 +26,10 @@ object AppConfig {
 
     // Jagh management Worker (hardcoded; not user-editable).
     const val JAGH_WORKER_URL = "https://jagh.jagh.workers.dev"
+    // Jagh sub-link Worker: returns only the list of subscription links
+    // ({"links": [...]}). The app downloads the configs directly from those
+    // links; no config traffic ever passes through Cloudflare.
+    const val JAGH_SUB_WORKER_URL = "https://jagh-sub.jagh.workers.dev"
     const val PREF_JAGH_DEVICE_ID = "pref_jagh_device_id"
 
     /** Preferences mapped to MMKV storage. */

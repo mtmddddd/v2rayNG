@@ -51,7 +51,9 @@ data class MainUiState(
     val jaghStartRequestId: String? = null,
     val jaghStats: JaghStats = JaghStats(),
     /** False when the Jagh manager disabled the app; the connect button must not start the VPN. */
-    val jaghEnabled: Boolean = true
+    val jaghEnabled: Boolean = true,
+    /** How many configs the last ping ranking holds; the change-config button needs at least 2. */
+    val jaghRankedCount: Int = 0
 )
 
 /**
@@ -63,6 +65,8 @@ sealed interface MainAction {
     data object ToggleService : MainAction
     /** Jagh one-button connect: fetch + ping-test + pick fastest, then start. */
     data object JaghConnect : MainAction
+    /** Jagh change-config: while connected, switch to the next config in the ping ranking. */
+    data object JaghChangeConfig : MainAction
     /** Start the VPN service (requested by the ViewModel after picking a server). */
     data object StartService : MainAction
     data object TestCurrentServer : MainAction
