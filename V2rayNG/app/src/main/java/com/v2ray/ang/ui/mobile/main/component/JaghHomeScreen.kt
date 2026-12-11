@@ -125,7 +125,10 @@ private fun JaghHeader() {
             modifier = Modifier.fillMaxWidth()
         ) {
             Image(
-                painter = painterResource(R.mipmap.ic_launcher),
+                // Foreground PNG directly: the adaptive-icon wrapper
+                // (R.mipmap.ic_launcher) crashes painterResource on launch;
+                // the old drawer used the foreground PNG too.
+                painter = painterResource(R.mipmap.ic_launcher_foreground),
                 contentDescription = null,
                 modifier = Modifier
                     .size(56.dp)
